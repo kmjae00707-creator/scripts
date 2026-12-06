@@ -1,0 +1,192 @@
+/**
+ * @name CsrAutoGift
+ * @description 정해진 채널에서 /csr gift 를 자동으로 실행해요. 봇이 알려주는 다음 시간에 맞춰서 다시 실행해요.
+ * @version 1.1.0
+ * @author cat
+ */
+
+// ===== 설정 =====
+const GUILD_ID = "1344629650323800107";
+const CHANNEL_ID = "1381072417509609543";
+const COMMAND = "csr";          // 슬래시 명령어 이름
+const SUBCOMMAND = "gift";      // 하위 명령어 이름
+const INTERVAL_MS = 60 * 60 * 1000 + 30 * 1000; // 봇 응답을 못 읽었을 때 기본 간격 (1시간 + 30초)
+const MARGIN_MS = 30 * 1000;    // 봇이 알려준 시간보다 30초 늦게 실행
+const REPLY_TIMEOUT_MS = 30 * 1000; // 봇 응답 기다리는 시간
+const RETRY_MS = 5 * 60 * 1000; // 실패하면 5분 뒤 다시
+const CHECK_MS = 30 * 1000;     // 30초마다 시간 확인
+
+module.exports = class CsrAutoGift {
+    constructor(meta) {
+        this.meta = meta;
+        this.timer = null;
+        this.busy = false;
+    }
+
+    start() {
+        const { Webpack } = BdApi;
+        // Discord API 모듈 (비슷한 모양의 superagent 함수와 헷갈리지 않게 object 만)
+        this.HTTP = Webpack.getModule(
+            m => m && typeof m === "object" && typeof m.get === "function" && typeof m.post === "function" &&
+                 typeof m.put === "function" && typeof m.patch === "function" && typeof m.del === "function",
+            { searchExports: true }
+        );
+        this.Dispatcher = Webpack.getModule(
+            m => m && typeof m === "object" && typeof m.dispatch === "function" && typeof m.subscribe === "function" && typeof m.unsubscribe === "function",
+            { searchExports: true }
+        );
+        this.AuthStore = Webpack.getStore("AuthenticationStore");
+        this.UserStore = Webpack.getStore("UserStore");
+        if (!this.HTTP || !this.Dispatcher || !this.AuthStore || !this.UserStore) {
+            this.toast("Discord 내부 모듈을 못 찾았어요. Discord 업데이트로 깨졌을 수 있어요.", "error");
+            return;
+        }
+        this.tick();
+        this.timer = setInterval(() => this.tick(), CHECK_MS);
+    }
+
+    stop() {
+        clearInterval(this.timer);
+        this.timer = null;
+        this.stopWaiting?.();
+    }
+
+    toast(msg, type = "info") {
+        BdApi.UI.showToast(`[CsrAutoGift] ${msg}`, { type });
+    }
+
+    get nextRun() {
+        const n = BdApi.Data.load(this.meta.name, "nextRun");
+        if (n != null) return n;
+        const last = BdApi.Data.load(this.meta.name, "lastRun"); // 1.0 버전 데이터
+        return last ? last + INTERVAL_MS : 0;
+    }
+    set nextRun(v) { BdApi.Data.save(this.meta.name, "nextRun", v); }
+
+    fmt(t) { return new Date(t).toLocaleTimeString(); }
+
+    async tick(force = false) {
+        if (this.busy) return;
+        if (!force && Date.now() < this.nextRun) return;
+        this.busy = true;
+        try {
+            const reply = this.waitForReply();
+            await this.sendGift();
+            const msg = await reply;
+            this.handleReply(msg);
+        } catch (e) {
+            this.stopWaiting?.();
+            console.error("[CsrAutoGift]", e);
+            this.toast("실행 실패: " + (e?.body?.message ?? e?.message ?? e), "error");
+            this.nextRun = Date.now() + RETRY_MS;
+        } finally {
+            this.busy = false;
+        }
+    }
+
+    handleReply(msg) {
+        if (!msg) {
+            this.nextRun = Date.now() + INTERVAL_MS;
+            this.toast(`보냈는데 봇 응답을 못 읽었어요. ${this.fmt(this.nextRun)}에 다시 할게요.`, "warning");
+            return;
+        }
+        const text = msg.content ?? "";
+        const ts = text.match(/<t:(\d+)(?::\w)?>/);
+        if (ts) {
+            // 쿨타임: 봇이 알려준 시간에 맞춤
+            this.nextRun = Number(ts[1]) * 1000 + MARGIN_MS;
+            this.toast(`아직 쿨타임이에요. ${this.fmt(this.nextRun)}에 다시 할게요.`, "info");
+        } else {
+            this.nextRun = Date.now() + INTERVAL_MS;
+            const first = text.split("\n")[0].slice(0, 80);
+            this.toast(`${first || "선물 받음"} (다음: ${this.fmt(this.nextRun)})`, "success");
+        }
+    }
+
+    // 내 /csr gift 에 대한 봇 응답 메시지를 기다림 (다른 사람 응답은 무시)
+    waitForReply() {
+        const me = this.UserStore.getCurrentUser()?.id;
+        return new Promise(resolve => {
+            const handler = ({ message }) => {
+                if (!message || message.channel_id !== CHANNEL_ID) return;
+                const meta = message.interaction_metadata ?? message.interaction;
+                if (!meta || meta.user?.id !== me) return;
+                if (!/gift/.test(meta.name ?? "")) return;
+                if (!message.content) return; // "생각 중..." 같은 지연 응답은 수정될 때까지 기다림
+                done(message);
+            };
+            const done = value => {
+                clearTimeout(timeout);
+                this.Dispatcher.unsubscribe("MESSAGE_CREATE", handler);
+                this.Dispatcher.unsubscribe("MESSAGE_UPDATE", handler);
+                this.stopWaiting = null;
+                resolve(value);
+            };
+            const timeout = setTimeout(() => done(null), REPLY_TIMEOUT_MS);
+            this.Dispatcher.subscribe("MESSAGE_CREATE", handler);
+            this.Dispatcher.subscribe("MESSAGE_UPDATE", handler);
+            this.stopWaiting = () => done(null);
+        });
+    }
+
+    async findCommand() {
+        if (this.cmd) return this.cmd;
+        const res = await this.HTTP.get({ url: `/guilds/${GUILD_ID}/application-command-index`, rejectWithError: true });
+        const cmds = res?.body?.application_commands ?? [];
+        const cmd = cmds.find(c => c.name === COMMAND && (c.type ?? 1) === 1);
+        if (!cmd) throw new Error(`이 서버에서 /${COMMAND} 명령어를 못 찾았어요`);
+        const sub = (cmd.options ?? []).find(o => o.name === SUBCOMMAND && o.type === 1);
+        if (!sub) throw new Error(`/${COMMAND} 안에 ${SUBCOMMAND} 하위 명령어가 없어요`);
+        this.cmd = cmd;
+        return cmd;
+    }
+
+    nonce() {
+        return ((BigInt(Date.now()) - 1420070400000n) << 22n).toString();
+    }
+
+    async sendGift() {
+        const cmd = await this.findCommand();
+        const sessionId = this.AuthStore.getSessionId();
+        if (!sessionId) throw new Error("Discord 연결이 아직 안 됐어요");
+
+        await this.HTTP.post({
+            url: "/interactions",
+            rejectWithError: true,
+            body: {
+                type: 2,
+                application_id: cmd.application_id,
+                guild_id: GUILD_ID,
+                channel_id: CHANNEL_ID,
+                session_id: sessionId,
+                nonce: this.nonce(),
+                data: {
+                    version: cmd.version,
+                    id: cmd.id,
+                    guild_id: cmd.guild_id,
+                    name: cmd.name,
+                    type: 1,
+                    options: [{ type: 1, name: SUBCOMMAND, options: [] }],
+                    attachments: []
+                }
+            }
+        });
+    }
+
+    getSettingsPanel() {
+        const wrap = document.createElement("div");
+        wrap.style.cssText = "color: var(--text-normal); display: flex; flex-direction: column; gap: 8px;";
+        const info = document.createElement("div");
+        const update = () => {
+            const next = this.nextRun;
+            info.textContent = next ? `다음 실행: ${new Date(next).toLocaleString()}` : "곧 실행해요";
+        };
+        update();
+        const btn = document.createElement("button");
+        btn.textContent = "지금 바로 실행";
+        btn.style.cssText = "padding: 6px 12px; border-radius: 6px; background: var(--brand-500, #5865f2); color: #fff; border: 0; cursor: pointer; width: fit-content;";
+        btn.onclick = async () => { await this.tick(true); update(); };
+        wrap.append(info, btn);
+        return wrap;
+    }
+};
