@@ -1,0 +1,11 @@
+New-Item -ItemType Directory -Force C:\Scripts | Out-Null
+Set-Content C:\Scripts\restart-discord.ps1 -Encoding utf8 -Value @'
+Stop-Process -Name Discord -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 5
+Start-Process "$env:LOCALAPPDATA\Discord\Update.exe" -ArgumentList '--processStart','Discord.exe'
+'@
+$action   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\Scripts\restart-discord.ps1"
+$trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 30)
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "Restart Discord" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
